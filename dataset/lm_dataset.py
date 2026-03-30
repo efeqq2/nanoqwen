@@ -28,6 +28,7 @@ class PretrainDataset(Dataset):
                 samples.append(data)
         return samples
 
+#魔法方法
     def __len__(self):
         return len(self.samples)
 
@@ -42,202 +43,118 @@ class PretrainDataset(Dataset):
             truncation=True,
             return_tensors='pt'
         )
+        # encoding.input_ids 可能的形状：[1, seq_len] 或 [seq_len]
+        # squeeze() 去掉大小为1的维度
+        # 结果：[seq_len] - 一维的 token ID 列表
+
+        # 例如：
+        # 原始文本: "Hello world"
+        # input_ids: [101, 7592, 2088, 102]  # 对应 [CLS, Hello, world, SEP]
         input_ids = encoding.input_ids.squeeze()
+        # 假设 pad_token_id = 0
+        # input_ids:  [101, 7592, 2088, 102, 0, 0, 0]  # 后面是padding
+        # loss_mask:  [True, True, True, True, False, False, False]
         loss_mask = (input_ids != self.tokenizer.pad_token_id)
+        # 原始数据
+        # texts = ["Hello world", "Hi there my friend"]
+
+        # # tokenize后（padding到相同长度）
+        # input_ids = [
+        #     [101, 7592, 2088, 102, 0, 0],     # "Hello world" + padding
+        #     [101, 7592, 2045, 2026, 2767, 102] # "Hi there my friend"
+        # ]
+
+        # # loss_mask
+        # loss_mask = [
+        #     [True, True, True, True, False, False],  # 前4个是真实token
+        #     [True, True, True, True, True, True]     # 全是真实token
+        # ]
 
         X = torch.tensor(input_ids[:-1], dtype=torch.long)
         Y = torch.tensor(input_ids[1:], dtype=torch.long)
+
+        # ## X 和 Y 的取法
+
+        # ```python
+        # X = torch.tensor(input_ids[:-1], dtype=torch.long)  # 前49个token
+        # Y = torch.tensor(input_ids[1:], dtype=torch.long)   # 后49个token
+        # ```
+
+        # **具体示例：**
+        # ```python
+        # # 原始序列（长度50）
+        # input_ids = [101, 7592, 2088, 102, 2023, ..., 999]  # 50个token
+
+        # # X (输入) = 前49个
+        # X = [101, 7592, 2088, 102, 2023, ..., 888]  # input_ids[:-1]
+
+        # # Y (标签) = 后49个  
+        # Y = [7592, 2088, 102, 2023, 999, ..., 999]  # input_ids[1:]
+        # ```
+
+        # ## 训练原理：下一个词预测
+
+        # | 位置 | 输入 X | 目标 Y | 含义 |
+        # |------|--------|--------|------|
+        # | 0 | 101 | 7592 | 给定101，预测7592 |
+        # | 1 | 7592 | 2088 | 给定7592，预测2088 |
+        # | 2 | 2088 | 102 | 给定2088，预测102 |
+        # | ... | ... | ... | ... |
+        # | 48 | 888 | 999 | 给定888，预测999 |
+
+        # ## 损失计算：一次计算49个位置
+
+        # **不是计算50次loss，而是1次计算包含49个位置的loss！**
+
+        # ```python
+        # # 模型前向传播
+        # logits = model(X)  # 形状: [49, vocab_size]
+
+        # # 损失计算（一次性计算所有位置）
+        # loss = CrossEntropyLoss(logits, Y)  # 自动处理所有49个位置
+        # ```
+
+        # ## 实际训练流程
+
+        # ```python
+        # # 1. 输入序列
+        # input_ids = [101, 7592, 2088, 102, 2023]  # 长度5
+
+        # # 2. 构造训练对
+        # X = [101, 7592, 2088, 102]     # 前4个
+        # Y = [7592, 2088, 102, 2023]    # 后4个
+
+        # # 3. 模型预测
+        # predictions = model(X)  # [4, vocab_size]
+
+        # # 4. 计算损失（一次性计算4个位置）
+        # loss = criterion(predictions, Y)  # 标量值
+        # ```
+
+        # ## 为什么这样设计？
+
+        # 1. **并行计算** - GPU可以同时处理所有位置
+        # 2. **效率高** - 一次前向传播预测多个token
+        # 3. **Teacher Forcing** - 训练时用真实历史，而非模型预测
+
+        # ## 推理时的区别
+
+        # ```python
+        # # 训练：并行预测所有位置
+        # X = [101, 7592, 2088, 102]
+        # Y_pred = model(X)  # 一次预测4个位置
+
+        # # 推理：逐个生成
+        # tokens = [101]
+        # for i in range(max_len):
+        #     next_token = model(tokens).argmax()
+        #     tokens.append(next_token)
+        # ```
+
+        # **总结：** 长度50的数据会产生49个训练样本，但只计算1次loss（包含49个位置的损失），这样既高效又能充分利用序列信息。
         loss_mask = torch.tensor(loss_mask[1:], dtype=torch.long)
         return X, Y, loss_mask
 
-
-class SFTDataset(Dataset):
-    def __init__(self, jsonl_path, tokenizer, max_length=1024):
-        super().__init__()
-        self.tokenizer = tokenizer
-        self.max_length = max_length
-        self.samples = self.load_data(jsonl_path)
-        self.bos_id = tokenizer('<|im_start|>assistant', add_special_tokens=False).input_ids
-        self.eos_id = tokenizer('<|im_end|>', add_special_tokens=False).input_ids
-
-    def __len__(self):
-        return len(self.samples)
-
-    def load_data(self, path):
-        samples = []
-        with open(path, 'r', encoding='utf-8') as f:
-            for line_num, line in enumerate(f, 1):
-                data = json.loads(line.strip())
-                samples.append(data)
-        return samples
-
-    def _create_chat_prompt(self, conversations):
-        """构建符合ChatML格式的对话"""
-        messages = []
-        for i, turn in enumerate(conversations):
-            role = 'user' if i % 2 == 0 else 'assistant'
-            messages.append({"role": role, "content": turn['content']})
-        return self.tokenizer.apply_chat_template(
-            messages,
-            tokenize=False,
-            add_generation_prompt=False
-        )
-
-    def _generate_loss_mask(self, input_ids):
-        loss_mask = [0] * len(input_ids)
-        i = 0
-        while i < len(input_ids):
-            if input_ids[i:i + len(self.bos_id)] == self.bos_id:
-                start = i + len(self.bos_id)
-                end = start
-                while end < len(input_ids):
-                    if input_ids[end:end + len(self.eos_id)] == self.eos_id:
-                        break
-                    end += 1
-                for j in range(start + 1, min(end + len(self.eos_id) + 1, self.max_length)):
-                    loss_mask[j] = 1
-                i = end + len(self.eos_id) if end < len(input_ids) else len(input_ids)
-            else:
-                i += 1
-        return loss_mask
-
-    def __getitem__(self, index):
-        sample = self.samples[index]
-        # 构建对话提示
-        prompt = self._create_chat_prompt(sample['conversations'])
-        input_ids = self.tokenizer(prompt).input_ids[:self.max_length]
-        input_ids += [self.tokenizer.pad_token_id] * (self.max_length - len(input_ids))
-
-        # 生成动态损失掩码
-        loss_mask = self._generate_loss_mask(input_ids)
-
-        # 构建训练数据
-        X = torch.tensor(input_ids[:-1], dtype=torch.long)
-        Y = torch.tensor(input_ids[1:], dtype=torch.long)
-        loss_mask = torch.tensor(loss_mask[1:], dtype=torch.long)  # 对齐预测位置
-
-        return X, Y, loss_mask
-
-
-class DPODataset(Dataset):
-    def __init__(self, file_path, tokenizer, max_length=4096):
-        super().__init__()
-        self.tokenizer = tokenizer
-        self.max_length = max_length
-        self.padding = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
-        self.bos_id = tokenizer('<|im_start|>assistant', add_special_tokens=False).input_ids
-        self.eos_id = tokenizer('<|im_end|>', add_special_tokens=False).input_ids
-        with open(file_path, 'r', encoding='utf-8') as f:
-            self.data = []
-            for line in f:
-                line = line.strip()
-                obj = json.loads(line)
-                self.data.append(obj)
-
-    def __len__(self):
-        return len(self.data)
-
-    def __getitem__(self, index):
-        item = self.data[index]
-        chosen = item['chosen']  # 是一个 list，里面包含若干 {role, content}
-        rejected = item['rejected']  # 同上
-        chosen_prompt = self.tokenizer.apply_chat_template(
-            chosen, tokenize=False, add_generation_prompt=False
-        )
-
-        rejected_prompt = self.tokenizer.apply_chat_template(
-            rejected, tokenize=False, add_generation_prompt=False
-        )
-        chosen_encoding = self.tokenizer(
-            chosen_prompt, truncation=True, max_length=self.max_length, padding='max_length'
-        )
-        rejected_encoding = self.tokenizer(
-            rejected_prompt, truncation=True, max_length=self.max_length, padding='max_length'
-        )
-
-        chosen_input_ids = chosen_encoding['input_ids']
-        chosen_loss_mask = self._generate_loss_mask(chosen_input_ids)
-
-        rejected_input_ids = rejected_encoding['input_ids']
-        rejected_loss_mask = self._generate_loss_mask(rejected_input_ids)
-        x_chosen = torch.tensor(chosen_input_ids[:-1], dtype=torch.long)
-        y_chosen = torch.tensor(chosen_input_ids[1:], dtype=torch.long)
-        mask_chosen = torch.tensor(chosen_loss_mask[1:], dtype=torch.long)
-        x_rejected = torch.tensor(rejected_input_ids[:-1], dtype=torch.long)
-        y_rejected = torch.tensor(rejected_input_ids[1:], dtype=torch.long)
-        mask_rejected = torch.tensor(rejected_loss_mask[1:], dtype=torch.long)
-
-        return {
-            'x_chosen': x_chosen,
-            'y_chosen': y_chosen,
-            'mask_chosen': mask_chosen,
-            'x_rejected': x_rejected,
-            'y_rejected': y_rejected,
-            'mask_rejected': mask_rejected
-        }
-
-    def _generate_loss_mask(self, input_ids):
-        loss_mask = [0] * len(input_ids)
-        i = 0
-        while i < len(input_ids):
-            if input_ids[i:i + len(self.bos_id)] == self.bos_id:
-                start = i + len(self.bos_id)
-                end = start
-                while end < len(input_ids):
-                    if input_ids[end:end + len(self.eos_id)] == self.eos_id:
-                        break
-                    end += 1
-                for j in range(start + 1, min(end + len(self.eos_id) + 1, self.max_length)):
-                    loss_mask[j] = 1
-                i = end + len(self.eos_id) if end < len(input_ids) else len(input_ids)
-            else:
-                i += 1
-        return loss_mask
-
-
-class RLAIFDataset(Dataset):
-    def __init__(self, jsonl_path, tokenizer, max_length=1024):
-        super().__init__()
-        self.tokenizer = tokenizer
-        self.max_length = max_length
-        self.samples = self.load_data(jsonl_path)
-        self.bos_id = tokenizer('<|im_start|>assistant', add_special_tokens=False).input_ids
-        self.eos_id = tokenizer('<|im_end|>', add_special_tokens=False).input_ids
-
-    def __len__(self):
-        return len(self.samples)
-
-    def load_data(self, path):
-        samples = []
-        with open(path, 'r', encoding='utf-8') as f:
-            for line_num, line in enumerate(f, 1):
-                data = json.loads(line.strip())
-                samples.append(data)
-        return samples
-
-    def _create_chat_prompt(self, conversations):
-        """构建符合ChatML格式的对话"""
-        messages = []
-        answer = ''
-        for i, turn in enumerate(conversations):
-            role = 'user' if i % 2 == 0 else 'assistant'
-            messages.append({"role": role, "content": turn['content']})
-            answer = turn['content']
-        return self.tokenizer.apply_chat_template(
-            messages[:-1],
-            tokenize=False,
-            add_generation_prompt=True
-        ), answer
-
-    def __getitem__(self, index):
-        sample = self.samples[index]
-        # 构建对话提示
-        prompt, answer = self._create_chat_prompt(sample['conversations'])
-
-        return {
-            'prompt': prompt,
-            'answer': answer
-        }
 
 
 if __name__ == "__main__":
